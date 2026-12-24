@@ -73,11 +73,13 @@ a public repository it is permanent. **If a tool, harness, or template appends o
 default, remove it before committing** — a default is not an exemption, and "the
 tooling added it" is not a reason it may stay.
 
-Before pushing, run the full check (build/test/clippy/fmt) with **both** feature configs. If you touched anything in `crates/actus-server/src/server.rs`, `crates/actus-server/src/middleware/`, or the routing in `crates/actus-controller/src/lib.rs`, also smoke-test `examples/basic` end-to-end with `cargo run -p actus-basic-example` + `curl`.
+Before pushing, run the full check (build/test/clippy/fmt) with **both** feature configs, and clippy on the newest stable toolchain too (`rustup toolchain list`, then `cargo +<version> clippy --all-targets`): CI takes each new stable the day it ships, and a lint added there fails only there. After pushing, look at CI for that commit. If you touched anything in `crates/actus-server/src/server.rs`, `crates/actus-server/src/middleware/`, or the routing in `crates/actus-controller/src/lib.rs`, also smoke-test `examples/basic` end-to-end with `cargo run -p actus-basic-example` + `curl`.
 
 ### Releasing
 
 `./scripts/release.sh <major|minor|patch>` — computes the version from the manifest, bumps it, cuts the CHANGELOG, gates, commits, tags, pushes. (An explicit `X.Y.Z` is accepted for a prerelease or a deliberate skip.) **Pushing the tag is what publishes**: `.github/workflows/release.yml` fires on `v*` and uploads all five crates via crates.io Trusted Publishing (GitHub OIDC → a 30-minute token; no stored registry token, and none on any laptop). Don't publish by hand — `cargo publish` from a workstation bypasses the gate and the version/tag agreement check.
+
+**Push first, and release once CI is green on that exact commit.** Where `cargo-deny`, `cargo-semver-checks` or the 1.88 toolchain isn't installed, the script skips that gate with a warning, and the tag publishes whatever CI says.
 
 Pick the bump from the `[Unreleased]` entries: new public API is **minor**, fixes and docs are **patch**. The script refuses an empty `[Unreleased]`, a dirty tree, a non-default branch, a version that doesn't move forward, and an existing tag. Full description: `CONTRIBUTING.md` → Releasing.
 
