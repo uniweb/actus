@@ -10,6 +10,21 @@ See [Stability](README.md#stability) for what the `1.x` series commits to.
 
 ## [Unreleased]
 
+### Added
+
+- **A streamed body is compressed as it is sent.** With
+  `Server::with_compression`, a `reply::stream` whose reply names a
+  compressible `Content-Type` is now gzip- or brotli-encoded, as a buffered
+  body is, so a handler can send a long JSON body without holding it whole
+  and without giving up compression. Whenever the stream pauses, all it gave
+  is sent, so a client never waits for what the compressor holds back. A
+  stream that fails is cut without the encoding's end, so a client can tell it
+  from one that finished. A `Content-Length` the handler gave is dropped.
+  Brotli holds 4 to 8 MB for each stream being sent. **Behavior change:**
+  such a stream used to go out as it was. One with no `Content-Type`, and
+  every Server-Sent Events stream, still does; `Cache-Control: no-transform`
+  keeps any other as it is.
+
 ### Fixed
 
 - **A part of a body is never compressed.** A reply with a `Content-Range`

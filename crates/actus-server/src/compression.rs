@@ -2,13 +2,24 @@
 //!
 //! Build a [`CompressionLayer`] and hand it to [`crate::Server::with_compression`].
 //! For each response Actus picks an encoding from the request's
-//! `Accept-Encoding` (preferring brotli when offered), and — if the body is a
-//! buffered, compressible type above a size threshold — compresses it,
-//! setting `Content-Encoding` and appending `Vary: Accept-Encoding`.
+//! `Accept-Encoding` (preferring brotli when offered), and — if the body is of a
+//! compressible type — compresses it, setting `Content-Encoding` and appending
+//! `Vary: Accept-Encoding`.
 //!
-//! Scope: this compresses *buffered* response bodies (the common case — JSON
-//! API responses, `reply::bytes`). Streamed responses (`reply!(stream: …)`)
-//! and error bodies pass through uncompressed for now.
+//! * A **buffered** body (JSON, `reply::bytes`, an error's problem document) is
+//!   compressed whole, when it is above a size threshold and gets smaller.
+//! * A **streamed** body (`reply::stream`) is compressed as it is sent, when its
+//!   reply names a compressible `Content-Type`; a stream with none is sent as it
+//!   is. Whenever the stream pauses, all it gave is sent, so a client never waits
+//!   for what the compressor holds back. The size threshold does not apply, since
+//!   a stream's length is not known. A stream that fails is cut without the
+//!   encoding's end, so a client can tell it from one that finished.
+//!
+//! Never compressed: a Server-Sent Events stream, whose events are small and
+//! which would hold a compressor's memory (megabytes, for brotli) for as long as
+//! the client stays; a part of a body, sent with `Content-Range`; a reply that
+//! already has a `Content-Encoding`; and one sent with `Cache-Control:
+//! no-transform`.
 //!
 //! ```ignore
 //! use actus::prelude::*;
@@ -16,11 +27,15 @@
 //! Server::new(router).with_compression(CompressionLayer::new().min_size(256).prefer_gzip());
 //! ```
 
-use actus_reply::{ReplyData, ReplySpec};
+use actus_reply::{BodyStream, ReplyData, ReplySpec};
+use bytes::Bytes;
+use futures_util::Stream;
 use http::{HeaderValue, Response, header};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{self, Write};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 /// Negotiated content-encoding for a response.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +43,17 @@ enum Encoding {
     Brotli,
     Gzip,
     Identity,
+}
+
+impl Encoding {
+    /// Its name in `Content-Encoding`, or `None` for a body sent as it is.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Encoding::Brotli => Some("br"),
+            Encoding::Gzip => Some("gzip"),
+            Encoding::Identity => None,
+        }
+    }
 }
 
 /// A response-compression policy. See the [module docs](self).
@@ -42,6 +68,19 @@ pub struct CompressionLayer {
 /// per-request dynamic content: quality 11 is 10-100× slower for only ~5%
 /// additional savings.
 const DEFAULT_BROTLI_QUALITY: u32 = 4;
+
+/// How far back brotli looks for a repetition, as a power of two, in a buffered body: 4 MiB.
+const BROTLI_WINDOW: u32 = 22;
+
+/// The same in a streamed body, whose compressor is held for as long as the client takes to read
+/// it: 1 MiB. At quality 4 it holds 4 MB, or 7 for a stream that begins with a large chunk, where
+/// the buffered window holds 10 or 14; and what it sends is 0.2% to 2% larger (measured over 36 MB
+/// of prose).
+const BROTLI_STREAM_WINDOW: u32 = 20;
+
+/// How much of a stream is compressed before its task lets others run: under a millisecond's work.
+/// Brotli may take 2 MiB before it gives anything.
+const STEP: usize = 64 * 1024;
 
 impl Default for CompressionLayer {
     fn default() -> Self {
@@ -61,9 +100,10 @@ impl CompressionLayer {
         }
     }
 
-    /// Don't compress bodies smaller than `bytes`. Below the threshold the
-    /// encoder's framing overhead and the CPU cost outweigh the savings (and
-    /// a small response usually fits in one packet anyway).
+    /// Don't compress buffered bodies smaller than `bytes`. Below the threshold
+    /// the encoder's framing overhead and the CPU cost outweigh the savings (and
+    /// a small response usually fits in one packet anyway). A streamed body's
+    /// size is not known when it starts, so this does not apply to one.
     pub fn min_size(mut self, bytes: usize) -> Self {
         self.min_size = bytes;
         self
@@ -125,6 +165,7 @@ impl CompressionLayer {
             Encoding::Identity => return data,
             other => other,
         };
+        let streams = data.header("content-type").is_some_and(streams_compressed);
         match data {
             // A handler that built its own `ReplySpec`: compress the payload
             // in place, keeping the status/headers — unless it already set a
@@ -138,9 +179,26 @@ impl CompressionLayer {
                     return ReplyData::Rich(spec);
                 }
                 let inner = std::mem::replace(&mut spec.payload, ReplyData::Empty);
-                let (payload, encoded_as) = self.compress_payload(inner, enc);
+                let (payload, encoded_as) = match inner {
+                    ReplyData::Stream(body) if streams => {
+                        let body = Compressed {
+                            body,
+                            enc,
+                            brotli_quality: self.brotli_quality,
+                            encoder: None,
+                            chunk: Bytes::new(),
+                            held: false,
+                            over: false,
+                        };
+                        (ReplyData::Stream(Box::pin(body)), enc.name())
+                    }
+                    other => self.compress_payload(other, enc),
+                };
                 spec.payload = payload;
                 if let Some(name) = encoded_as {
+                    // The length a handler gave is the unencoded one.
+                    spec.headers
+                        .retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
                     spec.headers
                         .insert("content-encoding".to_string(), name.to_string());
                 }
@@ -157,19 +215,18 @@ impl CompressionLayer {
         }
     }
 
-    /// Compress a single payload. Returns the (possibly transformed) payload
-    /// and the encoding name to advertise — `None` means "not encoded" (the
-    /// payload may still have changed shape, e.g. `Json` → buffered `Bytes`,
-    /// but it's wire-identical). Streams / `Empty` / nested `Rich` pass through.
+    /// Compress a single buffered payload. Returns the (possibly transformed)
+    /// payload and the encoding name to advertise — `None` means "not encoded"
+    /// (the payload may still have changed shape, e.g. `Json` → buffered `Bytes`,
+    /// but it's wire-identical). `Empty` and a nested `Rich` pass through, and so
+    /// does a stream, which only its reply's headers can say the type of.
     fn compress_payload(
         &self,
         payload: ReplyData,
         enc: Encoding,
     ) -> (ReplyData, Option<&'static str>) {
-        let name = match enc {
-            Encoding::Gzip => "gzip",
-            Encoding::Brotli => "br",
-            Encoding::Identity => return (payload, None),
+        let Some(name) = enc.name() else {
+            return (payload, None);
         };
         match payload {
             ReplyData::Json(value) => {
@@ -220,8 +277,6 @@ impl CompressionLayer {
                     _ => (ReplyData::Bytes { content_type, data }, None),
                 }
             }
-            // Streams compress-on-the-fly is a future addition; `Empty` and a
-            // nested `Rich` have nothing to do here.
             other => (other, None),
         }
     }
@@ -303,12 +358,7 @@ fn negotiate(accept_encoding: Option<&str>, prefer_brotli: bool) -> Encoding {
 /// types, so we never re-compress something already compressed (zip, images,
 /// video, fonts, …).
 fn is_compressible(content_type: &str) -> bool {
-    let ct = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let ct = media_type(content_type);
     ct.starts_with("text/")
         || ct == "application/json"
         || ct == "application/javascript"
@@ -321,6 +371,22 @@ fn is_compressible(content_type: &str) -> bool {
         || ct == "image/svg+xml"
         || ct.ends_with("+json")
         || ct.ends_with("+xml")
+}
+
+/// Whether a stream of this `Content-Type` is compressed as it is sent: every compressible type
+/// but an event stream (module docs).
+fn streams_compressed(content_type: &str) -> bool {
+    is_compressible(content_type) && media_type(content_type) != "text/event-stream"
+}
+
+/// The type a `Content-Type` names, in lower case, without its parameters.
+fn media_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 fn encode(enc: Encoding, data: &[u8], brotli_quality: u32) -> Option<Vec<u8>> {
@@ -336,12 +402,143 @@ fn encode(enc: Encoding, data: &[u8], brotli_quality: u32) -> Option<Vec<u8>> {
                 // (buffer_size, quality 0..=11, lgwin 10..=24). Quality
                 // configurable via `CompressionLayer::brotli_quality`; default 4 is
                 // the speed/ratio sweet spot for per-request dynamic content.
-                let mut w = brotli::CompressorWriter::new(&mut out, 4096, brotli_quality, 22);
+                let mut w =
+                    brotli::CompressorWriter::new(&mut out, 4096, brotli_quality, BROTLI_WINDOW);
                 w.write_all(data).ok()?;
             } // drop finalizes the stream and flushes into `out`
             Some(out)
         }
         Encoding::Identity => None,
+    }
+}
+
+/// A streamed body, compressed as it is sent.
+struct Compressed {
+    body: BodyStream,
+    enc: Encoding,
+    brotli_quality: u32,
+    /// Made for the first chunk.
+    encoder: Option<Encoder>,
+    /// What is left to compress of the chunk in hand.
+    chunk: Bytes,
+    /// Whether the encoder may be holding back some of what it was given.
+    held: bool,
+    /// Whether the stream has ended or failed.
+    over: bool,
+}
+
+/// A compressor that writes into a buffer of its own, taken from it as it fills.
+enum Encoder {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Brotli(Box<brotli::CompressorWriter<Vec<u8>>>),
+}
+
+impl Encoder {
+    /// One for a stream whose first chunk is `first` bytes long. Brotli chooses by it how much to
+    /// remember, as it would by the size of a whole body: it is slower without, and compresses less.
+    fn new(enc: Encoding, brotli_quality: u32, first: usize) -> Self {
+        match enc {
+            Encoding::Brotli => {
+                let params = brotli::enc::BrotliEncoderParams {
+                    quality: brotli_quality as i32,
+                    lgwin: BROTLI_STREAM_WINDOW as i32,
+                    size_hint: first,
+                    ..Default::default()
+                };
+                let writer = brotli::CompressorWriter::with_params(Vec::new(), 4096, &params);
+                Encoder::Brotli(Box::new(writer))
+            }
+            _ => Encoder::Gzip(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::default(),
+            )),
+        }
+    }
+
+    /// `data`, compressed after all that came before it. Some of it may be held back.
+    fn write(&mut self, data: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Encoder::Gzip(w) => w.write_all(data)?,
+            Encoder::Brotli(w) => w.write_all(data)?,
+        }
+        Ok(self.take())
+    }
+
+    /// All that was held back, so what is out decodes to all that was given.
+    fn flush(&mut self) -> io::Result<Vec<u8>> {
+        match self {
+            Encoder::Gzip(w) => w.flush()?,
+            Encoder::Brotli(w) => w.flush()?,
+        }
+        Ok(self.take())
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(match self {
+            Encoder::Gzip(w) => w.get_mut(),
+            Encoder::Brotli(w) => w.get_mut(),
+        })
+    }
+
+    /// The encoding's end, after whatever was held back.
+    fn finish(self) -> io::Result<Vec<u8>> {
+        match self {
+            Encoder::Gzip(w) => w.finish(),
+            Encoder::Brotli(w) => Ok(w.into_inner()),
+        }
+    }
+}
+
+impl Stream for Compressed {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let mut taken = 0;
+        loop {
+            if this.over {
+                return Poll::Ready(None);
+            }
+            if taken >= STEP {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let new = |first| Encoder::new(this.enc, this.brotli_quality, first);
+            let out = if !this.chunk.is_empty() {
+                let encoder = this.encoder.get_or_insert_with(|| new(this.chunk.len()));
+                this.held = true;
+                let part = this.chunk.split_to(this.chunk.len().min(STEP));
+                taken += part.len();
+                encoder.write(&part)
+            } else {
+                match this.body.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        this.chunk = chunk;
+                        continue;
+                    }
+                    Poll::Ready(None) => {
+                        this.over = true;
+                        this.encoder.take().unwrap_or_else(|| new(0)).finish()
+                    }
+                    // The encoding is never ended, so what came before the failure does not
+                    // pass for the whole.
+                    Poll::Ready(Some(Err(e))) => Err(e),
+                    Poll::Pending if this.held => {
+                        this.held = false;
+                        this.encoder.as_mut().map_or(Ok(Vec::new()), Encoder::flush)
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            };
+            match out {
+                Ok(out) if out.is_empty() => continue,
+                Ok(out) => return Poll::Ready(Some(Ok(Bytes::from(out)))),
+                Err(e) => {
+                    this.over = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
+            }
+        }
     }
 }
 
@@ -683,6 +880,265 @@ mod tests {
             panic!("expected Rich, got {out:?}")
         };
         assert_eq!(spec.payload, part());
+    }
+
+    // ===== streamed bodies =====
+
+    use futures_util::StreamExt;
+    use std::io::Read;
+
+    /// A reply streaming `chunks`, the source pausing before each.
+    fn streamed(headers: &[(&str, &str)], chunks: Vec<io::Result<Bytes>>) -> ReplyData {
+        let mut reply = actus_reply::build_reply();
+        for (name, value) in headers {
+            reply = reply.header(*name, *value);
+        }
+        let paused = futures_util::stream::iter(chunks).then(|chunk| async move {
+            tokio::task::yield_now().await;
+            chunk
+        });
+        reply.body(actus_reply::stream(paused)).done()
+    }
+
+    /// Text that is not one repetition, so a compressor has something to hold back.
+    fn text(len: usize) -> Bytes {
+        let mut n = 7u32;
+        let words = std::iter::repeat_with(|| {
+            n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            format!("{} ", n >> 12)
+        });
+        let mut out: String = words.take(len / 6 + 1).collect();
+        out.truncate(len);
+        Bytes::from(out)
+    }
+
+    /// The pieces a streamed reply sends, and whether it failed.
+    async fn sent(reply: ReplyData) -> (Vec<Bytes>, bool) {
+        let ReplyData::Rich(spec) = reply else {
+            panic!("expected Rich, got {reply:?}")
+        };
+        let ReplyData::Stream(mut body) = spec.payload else {
+            panic!("expected a stream, got {:?}", spec.payload)
+        };
+        let mut pieces = Vec::new();
+        while let Some(piece) = body.next().await {
+            match piece {
+                Ok(piece) => pieces.push(piece),
+                Err(_) => {
+                    assert!(body.next().await.is_none(), "nothing follows a failure");
+                    return (pieces, true);
+                }
+            }
+        }
+        (pieces, false)
+    }
+
+    /// What `pieces` decode to, and whether they are a whole encoding.
+    fn decoded(encoding: &str, pieces: &[Bytes]) -> (Vec<u8>, bool) {
+        let coded = pieces.concat();
+        let mut out = Vec::new();
+        let read = match encoding {
+            "br" => brotli::Decompressor::new(coded.as_slice(), 4096).read_to_end(&mut out),
+            _ => flate2::read::GzDecoder::new(coded.as_slice()).read_to_end(&mut out),
+        };
+        (out, read.is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_compressed_as_it_is_sent() {
+        for encoding in ["br", "gzip"] {
+            // One chunk is more than is compressed at a time, and one is empty.
+            let chunks = [text(100), Bytes::new(), text(5 * STEP + 1), text(3)];
+            let reply = streamed(
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Content-Length", "327784"),
+                ],
+                chunks.iter().cloned().map(Ok).collect(),
+            );
+            let out = CompressionLayer::new().compress_reply(reply, Some(encoding));
+            assert_eq!(out.header("content-encoding"), Some(encoding));
+            assert_eq!(out.header("content-length"), None, "it was the plain one's");
+            let (pieces, failed) = sent(out).await;
+            assert!(!failed);
+            assert!(pieces.len() >= 3, "a piece for each that has anything");
+            let whole = chunks.concat();
+            assert!(pieces.concat().len() < whole.len());
+            assert_eq!(decoded(encoding, &pieces), (whole, true), "{encoding}");
+        }
+    }
+
+    #[test]
+    fn a_long_stream_does_not_hold_the_task_that_sends_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct Woken(AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+
+        const STEPS: usize = 12;
+        for encoding in ["br", "gzip"] {
+            // Neither source ever pauses.
+            for chunk in [STEPS * STEP, STEP / 4] {
+                let chunks = std::iter::repeat_n(text(chunk), STEPS * STEP / chunk).map(Ok);
+                let reply = actus_reply::build_reply()
+                    .header("Content-Type", "text/plain")
+                    .body(actus_reply::stream(futures_util::stream::iter(chunks)))
+                    .done();
+                let ReplyData::Rich(spec) =
+                    CompressionLayer::new().compress_reply(reply, Some(encoding))
+                else {
+                    panic!("expected Rich")
+                };
+                let ReplyData::Stream(mut body) = spec.payload else {
+                    panic!("expected a stream, got {:?}", spec.payload)
+                };
+                let woken = Arc::new(Woken(AtomicUsize::new(0)));
+                let waker = woken.clone().into();
+                let cx = &mut Context::from_waker(&waker);
+                let (mut polls, mut let_go) = (0, 0);
+                loop {
+                    polls += 1;
+                    match body.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(piece)) => drop(piece.unwrap()),
+                        Poll::Ready(None) => break,
+                        Poll::Pending => let_go += 1,
+                    }
+                }
+                assert!(polls > STEPS, "{encoding}: {polls} polls");
+                assert_eq!(woken.0.load(Relaxed), let_go, "and is asked for again");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_is_an_empty_encoding() {
+        for encoding in ["br", "gzip"] {
+            for chunks in [vec![], vec![Ok(Bytes::new())]] {
+                let reply = streamed(&[("Content-Type", "text/plain")], chunks);
+                let out = CompressionLayer::new().compress_reply(reply, Some(encoding));
+                let (pieces, failed) = sent(out).await;
+                assert_eq!(decoded(encoding, &pieces), (vec![], true), "{encoding}");
+                assert!(!failed);
+            }
+        }
+    }
+
+    /// Chunks that come one after the other with no pause are compressed together: flushed one by
+    /// one, small ones would not shrink at all.
+    #[tokio::test]
+    async fn chunks_that_come_together_are_compressed_together() {
+        for encoding in ["br", "gzip"] {
+            let line = Bytes::from_static(b"{\"line\":1}\n");
+            let lines = std::iter::repeat_n(line.clone(), 10_000);
+            let body = actus_reply::stream(futures_util::stream::iter(lines.map(Ok)));
+            let reply = actus_reply::build_reply()
+                .header("Content-Type", "application/json")
+                .body(body)
+                .done();
+            let out = CompressionLayer::new().compress_reply(reply, Some(encoding));
+            let (pieces, _) = sent(out).await;
+            assert!(pieces.concat().len() < 2000, "{encoding}");
+            assert_eq!(
+                decoded(encoding, &pieces),
+                (line.repeat(10_000), true),
+                "{encoding}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_can_read_all_that_was_given_whenever_the_stream_pauses() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        for encoding in ["br", "gzip"] {
+            let chunks = [text(20), text(3000), text(1)];
+            // The stream gives as many chunks as it is let, and waits.
+            let (source, mut given) = (chunks.clone(), 0);
+            let allowed = Arc::new(AtomicUsize::new(0));
+            let limit = allowed.clone();
+            let source = futures_util::stream::poll_fn(move |_| match source.get(given) {
+                None => Poll::Ready(None),
+                Some(_) if given == limit.load(Relaxed) => Poll::Pending,
+                Some(chunk) => {
+                    given += 1;
+                    Poll::Ready(Some(Ok(chunk.clone())))
+                }
+            });
+            let reply = actus_reply::build_reply()
+                .header("Content-Type", "text/plain")
+                .body(actus_reply::stream(source))
+                .done();
+            let ReplyData::Rich(spec) =
+                CompressionLayer::new().compress_reply(reply, Some(encoding))
+            else {
+                panic!("expected Rich")
+            };
+            let ReplyData::Stream(mut body) = spec.payload else {
+                panic!("expected a stream, got {:?}", spec.payload)
+            };
+            let cx = &mut Context::from_waker(std::task::Waker::noop());
+            let mut pieces = Vec::new();
+            loop {
+                match body.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(piece)) => pieces.push(piece.unwrap()),
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {
+                        let given = allowed.fetch_add(1, Relaxed);
+                        let (read, _) = decoded(encoding, &pieces);
+                        assert_eq!(read, chunks[..given].concat(), "{encoding}");
+                    }
+                }
+            }
+            assert_eq!(allowed.load(Relaxed), chunks.len(), "{encoding}");
+            assert_eq!(decoded(encoding, &pieces), (chunks.concat(), true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_does_not_pass_for_a_whole_one() {
+        for encoding in ["br", "gzip"] {
+            let lost = Err(io::Error::other("the source is gone"));
+            let reply = streamed(
+                &[("Content-Type", "application/json")],
+                vec![Ok(text(500)), lost, Ok(text(500))],
+            );
+            let out = CompressionLayer::new().compress_reply(reply, Some(encoding));
+            let (pieces, failed) = sent(out).await;
+            assert!(failed, "{encoding}");
+            assert_eq!(decoded(encoding, &pieces), (text(500).to_vec(), false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_left_alone_unless_its_type_is_compressible() {
+        let left_alone: [&[(&str, &str)]; 7] = [
+            &[],
+            &[("X-Other", "1")],
+            &[("Content-Type", "image/png")],
+            &[("Content-Type", "Text/Event-Stream; charset=utf-8")],
+            &[("Content-Type", "text/plain"), ("Content-Encoding", "zstd")],
+            &[
+                ("Content-Type", "text/plain"),
+                ("Cache-Control", "no-transform"),
+            ],
+            &[
+                ("Content-Type", "text/plain"),
+                ("Content-Range", "bytes 0-499/1000"),
+            ],
+        ];
+        for headers in left_alone {
+            let reply = streamed(headers, vec![Ok(text(500))]);
+            let before = reply.header("content-encoding").map(str::to_string);
+            let out = CompressionLayer::new().compress_reply(reply, Some("br, gzip"));
+            assert_eq!(out.header("content-encoding"), before.as_deref());
+            assert_eq!(sent(out).await, (vec![text(500)], false), "{headers:?}");
+        }
     }
 
     // ===== `brotli_quality()` =====

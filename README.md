@@ -373,7 +373,7 @@ The response always echoes the concrete `Origin` (never the literal `*`), so the
 
 ## Compression
 
-`Server::with_compression(...)` gzip/brotli-encodes responses — no reverse proxy needed. For each response Actus picks an encoding from the request's `Accept-Encoding` (parsed per RFC 7231 §5.3.4: q-values, `*` wildcard, `q=0` explicit disallow — the highest non-zero `q` wins, ties go to `prefer_brotli`), and if the body is a buffered, compressible type above a size threshold it compresses it, setting `Content-Encoding` and appending `Vary: Accept-Encoding`.
+`Server::with_compression(...)` gzip/brotli-encodes responses — no reverse proxy needed. For each response Actus picks an encoding from the request's `Accept-Encoding` (parsed per RFC 7231 §5.3.4: q-values, `*` wildcard, `q=0` explicit disallow — the highest non-zero `q` wins, ties go to `prefer_brotli`), and if the body is of a compressible type it compresses it, setting `Content-Encoding` and appending `Vary: Accept-Encoding`: a buffered body whole, when it is above a size threshold, and a streamed one as it is sent.
 
 ```rust
 Server::new(router).with_compression(CompressionLayer::new());                 // gzip/brotli, ≥ 1 KiB, brotli q=4
@@ -381,7 +381,9 @@ Server::new(router).with_compression(CompressionLayer::new().min_size(256).prefe
 Server::new(router).with_compression(CompressionLayer::new().brotli_quality(1)); // faster brotli, looser ratio
 ```
 
-Requires the `compression` feature — `actus = { version = "…", features = ["compression"] }` — which pulls in `flate2` + `brotli`; without it, `with_compression` / `CompressionLayer` don't exist. Scope today: buffered bodies of compressible content types — `text/*`, `application/json`, `*+json`, `*+xml`, `image/svg+xml`, `application/wasm`, … — including the `application/problem+json` error bodies; already-compressed types (images, video, zip) are skipped, as are streamed responses. No double-encoding (a handler that already set `Content-Encoding` is left alone), and a part of a body, sent with `Content-Range`, is never compressed.
+Requires the `compression` feature — `actus = { version = "…", features = ["compression"] }` — which pulls in `flate2` + `brotli`; without it, `with_compression` / `CompressionLayer` don't exist. The compressible content types are `text/*`, `application/json`, `*+json`, `*+xml`, `image/svg+xml`, `application/wasm`, … — the `application/problem+json` error bodies included; already-compressed types (images, video, zip) are skipped. No double-encoding (a handler that already set `Content-Encoding` is left alone), and a part of a body, sent with `Content-Range`, is never compressed.
+
+**A streamed body is compressed when its reply names its type.** `reply::stream(s)` alone says nothing of what it streams, so it goes out as it is; `build_reply().header("Content-Type", "application/json").body(reply::stream(s))` is compressed. Whenever the stream pauses, all it gave is sent, so a client never waits for what the compressor holds back; the size threshold does not apply. A stream that fails is cut without the encoding's end, so a client can tell it from one that finished. Brotli holds 4 to 8 MB for each stream being sent. A Server-Sent Events stream is never compressed: its events are small, and it stays open for as long as the client does.
 
 **Honors `Cache-Control: no-transform`** per RFC 7234 §5.2.1.6 / RFC 9111 §5.2.2.6 — a handler that stamps `Cache-Control: no-transform` on its reply opts out of compression. The directive name is matched case-insensitively and parsed token-by-token, so `no-cache, no-transform` and `private, no-transform, max-age=0` both work. Use this for signed payloads, content-addressed responses, or anything where byte-exact transit matters.
 
@@ -1255,7 +1257,7 @@ What's there today:
 - **Longest-prefix routing** at arbitrary depth, with multi-segment patterns inside controllers and a trailing `{...rest}` catch-all path parameter.
 - **Query as a multimap** — repeated keys accumulate; `Vec<String>` params get all values; `params.query()` for "catch the rest". Form-urlencoded bodies fold into the same map.
 - **CORS** — `Server::with_cors(CorsLayer::…)`: preflight `OPTIONS` answered automatically, `Access-Control-*` on every cross-origin response.
-- **Response compression** — `Server::with_compression(CompressionLayer::…)`: gzip/brotli, content-type- and size-gated (behind the `compression` feature). `Server::with_gzip_request_bodies()` decodes gzip request bodies, the body cap holding their decoded size.
+- **Response compression** — `Server::with_compression(CompressionLayer::…)`: gzip/brotli, content-type- and size-gated, a streamed body as it is sent (behind the `compression` feature). `Server::with_gzip_request_bodies()` decodes gzip request bodies, the body cap holding their decoded size.
 - **Streaming responses** — `reply!(stream: …)` writes a chunked body from any byte stream.
 - **Server-Sent Events** — `reply!(sse: events)` / `reply::sse(...)` with an `SseEvent` builder (multi-line `data`, `event`/`id`/`retry`, comment-line heartbeats); sets `Content-Type` and `Cache-Control` for you.
 - **WebSocket** — `ws::upgrade(...)` from a route handler: the server does the handshake and runs your closure on the connection (behind the `websocket` feature).
@@ -1271,7 +1273,6 @@ What's there today:
 
 ### Not built in
 
-- **Streaming-body compression** — compression covers buffered bodies (including `application/problem+json` errors); a streamed response (including SSE) goes out uncompressed for now.
 - **Request decoding beyond gzip** — `with_gzip_request_bodies()` decodes gzip; a brotli or zstd request body is refused with `415` (see [Compression](#compression)). A brotli stream declares its own window, up to 16 MiB, so decoding it needs its own bound before it is accepted.
 - **A rate-limit middleware** — the *policy* (key by what; algorithm; store) is application-specific and the framework can't pick correctly for someone else; see the [rate-limiting pattern](#rate-limiting) for a token-bucket recipe that's three field-types away from a Redis-backed version. What *is* shipped: the 429 + `Retry-After` plumbing (`WebError::TooManyRequests(Option<Duration>)`), the per-controller `#[controller(rate_limit = "class")]` label (`request.rate_limit_class`) that lets one limiter scope by controller without the scope living invisibly in `main()`, and `Router::rate_limit_classes()` for a startup coverage check that turns a typo'd class into a boot failure instead of a silently-unlimited controller.
 - **Service helpers** (DB pools, Redis, JWT) — by design. Services are just types you write; connect to whatever you want.
@@ -1285,7 +1286,7 @@ Actus is **1.0** — an API-stability commitment. Breaking changes now go throug
 - **A real consumer shipped against it.** A substantial production backend built on Actus — 27 controllers across ~13 k lines — exercises the core continuously: `app_routes!` / `routes!`, `#[controller(prepare = …)]` auth hooks, `Params`, `WebError`, `reply!`, `ReplyData`, `Outcome`, and a custom `Middleware`. The stress runbooks in `scripts/stress/` add load-shape confidence (124 k req/s on `/health`, 5 k concurrent WebSockets, no FD leak).
 - **The public API was deliberately reviewed.** Every public type, method, trait, and macro option was auditioned for naming, shape, and docs. The surface the real consumer leans on is committed to; every public item carries a `///` (enforced by `#![warn(missing_docs)]`); and the late-0.4 surface the consumer doesn't yet exercise got its own once-over before the freeze (see [`docs/1.0-freeze-audit.md`](docs/1.0-freeze-audit.md)).
 
-What's deliberately deferred is additive, not breaking: per-route body caps and timeouts (today's are per-controller and server-wide; see [`docs/proposals/per-route-body-caps.md`](docs/proposals/per-route-body-caps.md)) and streaming-body compression both slot in without a `2.0`. Route families shipped in full — the `#[controller(expects = "…")]` floor, the `Router::mounts()` inventory, `Server::router()`, and the compile-time `families` block in `app_routes!` (see [Route families](#route-families); design record [`docs/proposals/route-family-contracts.md`](docs/proposals/route-family-contracts.md)). See [Not built in](#not-built-in) for the by-design omissions.
+What's deliberately deferred is additive, not breaking: per-route body caps and timeouts (today's are per-controller and server-wide; see [`docs/proposals/per-route-body-caps.md`](docs/proposals/per-route-body-caps.md)) slot in without a `2.0`. Route families shipped in full — the `#[controller(expects = "…")]` floor, the `Router::mounts()` inventory, `Server::router()`, and the compile-time `families` block in `app_routes!` (see [Route families](#route-families); design record [`docs/proposals/route-family-contracts.md`](docs/proposals/route-family-contracts.md)). See [Not built in](#not-built-in) for the by-design omissions.
 
 ## Comparison
 

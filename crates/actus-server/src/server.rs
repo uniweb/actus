@@ -244,8 +244,10 @@ impl Server {
 
     /// Enables response compression (gzip / brotli). For each response Actus
     /// picks an encoding from the request's `Accept-Encoding` and compresses
-    /// buffered, compressible bodies above the layer's size threshold. See
-    /// [`CompressionLayer`]. *(Requires the `compression` feature.)*
+    /// bodies of a compressible type: a buffered one above the layer's size
+    /// threshold whole, a streamed one as it is sent. See
+    /// [`compression`](crate::compression). *(Requires the `compression`
+    /// feature.)*
     #[cfg(feature = "compression")]
     pub fn with_compression(mut self, layer: CompressionLayer) -> Self {
         self.compression = Some(Arc::new(layer));
@@ -899,8 +901,7 @@ impl Server {
             return self.complete_ws_upgrade(handler, ws_upgrade).await;
         }
         // Compression is the last transform — after response middleware,
-        // before the bytes leave. (Only buffered, compressible bodies above
-        // the threshold are touched.)
+        // before the bytes leave.
         #[cfg(feature = "compression")]
         if let Some(c) = &self.compression {
             data = c.compress_reply(
