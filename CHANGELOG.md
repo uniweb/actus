@@ -10,6 +10,12 @@ See [Stability](README.md#stability) for what the `1.x` series commits to.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A part of a body is never compressed.** A reply with a `Content-Range`
+  was encoded like any other, and its bytes were then not the ones the range
+  named (RFC 9110 §14.4).
+
 ## [1.11.1]
 
 ### Fixed

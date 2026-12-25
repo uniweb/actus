@@ -115,6 +115,11 @@ impl CompressionLayer {
         {
             return data;
         }
+        // A part of a body is the bytes `Content-Range` names of it. Encoded, they
+        // would be the bytes of another (RFC 9110 §14.4).
+        if data.header("content-range").is_some() {
+            return data;
+        }
 
         let enc = match negotiate(accept_encoding, self.prefer_brotli) {
             Encoding::Identity => return data,
@@ -661,6 +666,23 @@ mod tests {
             }
             other => panic!("expected Rich (compressed), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_part_of_a_body_is_never_compressed() {
+        // The bytes are those `Content-Range` names. Compressed, they would be others.
+        let part = || actus_reply::bytes("text/plain", vec![b'a'; 5000]);
+        let reply = actus_reply::build_reply()
+            .status(http::StatusCode::PARTIAL_CONTENT)
+            .header("Content-Range", "bytes 0-4999/10000")
+            .body(part())
+            .done();
+        let out = CompressionLayer::new().compress_reply(reply, Some("br, gzip"));
+        assert_eq!(out.header("content-encoding"), None);
+        let ReplyData::Rich(spec) = out else {
+            panic!("expected Rich, got {out:?}")
+        };
+        assert_eq!(spec.payload, part());
     }
 
     // ===== `brotli_quality()` =====
