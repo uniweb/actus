@@ -10,9 +10,11 @@
 //!   compressed whole, when it is above a size threshold and gets smaller.
 //! * A **streamed** body (`reply::stream`) is compressed as it is sent, when its
 //!   reply names a compressible `Content-Type`; a stream with none is sent as it
-//!   is. Whenever the stream pauses, all it gave is sent, so a client never waits
-//!   for what the compressor holds back. The size threshold does not apply, since
-//!   a stream's length is not known. A stream that fails is cut without the
+//!   is. Whenever the stream pauses, and every 64 KiB of it, all it gave is sent,
+//!   so a client never waits for what the compressor holds back. At the default
+//!   quality, brotli holds under 4 MB for it, whatever its chunks, and gzip under
+//!   0.5 MB (measured 2026-12-26). The size threshold does not apply, since a
+//!   stream's length is not known. A stream that fails is cut without the
 //!   encoding's end, so a client can tell it from one that finished.
 //!
 //! Never compressed: a Server-Sent Events stream, whose events are small and
@@ -73,13 +75,19 @@ const DEFAULT_BROTLI_QUALITY: u32 = 4;
 const BROTLI_WINDOW: u32 = 22;
 
 /// The same in a streamed body, whose compressor is held for as long as the client takes to read
-/// it: 1 MiB. At quality 4 it holds 4 MB, or 7 for a stream that begins with a large chunk, where
-/// the buffered window holds 10 or 14; and what it sends is 0.2% to 2% larger (measured over 36 MB
+/// it: 1 MiB. What it sends is 0.2% to 2% larger than with the buffered window (measured over 36 MB
 /// of prose).
 const BROTLI_STREAM_WINDOW: u32 = 20;
 
-/// How much of a stream is compressed before its task lets others run: under a millisecond's work.
-/// Brotli may take 2 MiB before it gives anything.
+/// The largest size hint a stream's brotli is given. Brotli sizes its tables by the hint, as by the
+/// size of a whole body, and from 1 MiB on it takes larger ones: at quality 4, a hash table about
+/// 4 MB larger. A stream holds it for as long as the client reads, so a first chunk of 1 MiB or more
+/// is hinted as less.
+const STREAM_HINT_MAX: usize = (1 << 20) - 1;
+
+/// How much of a stream is compressed at a time: under a millisecond's work. A stream is flushed
+/// every `STEP` of it, as it is when it pauses: brotli keeps what it needs to end a block until it
+/// ends one, and may take 2 MiB before it gives anything.
 const STEP: usize = 64 * 1024;
 
 impl Default for CompressionLayer {
@@ -188,6 +196,7 @@ impl CompressionLayer {
                             encoder: None,
                             chunk: Bytes::new(),
                             held: false,
+                            unflushed: 0,
                             over: false,
                         };
                         (ReplyData::Stream(Box::pin(body)), enc.name())
@@ -423,6 +432,8 @@ struct Compressed {
     chunk: Bytes,
     /// Whether the encoder may be holding back some of what it was given.
     held: bool,
+    /// How much the encoder was given since it last flushed.
+    unflushed: usize,
     /// Whether the stream has ended or failed.
     over: bool,
 }
@@ -436,13 +447,14 @@ enum Encoder {
 impl Encoder {
     /// One for a stream whose first chunk is `first` bytes long. Brotli chooses by it how much to
     /// remember, as it would by the size of a whole body: it is slower without, and compresses less.
+    /// It is told no more than [`STREAM_HINT_MAX`].
     fn new(enc: Encoding, brotli_quality: u32, first: usize) -> Self {
         match enc {
             Encoding::Brotli => {
                 let params = brotli::enc::BrotliEncoderParams {
                     quality: brotli_quality as i32,
                     lgwin: BROTLI_STREAM_WINDOW as i32,
-                    size_hint: first,
+                    size_hint: first.min(STREAM_HINT_MAX),
                     ..Default::default()
                 };
                 let writer = brotli::CompressorWriter::with_params(Vec::new(), 4096, &params);
@@ -509,7 +521,19 @@ impl Stream for Compressed {
                 this.held = true;
                 let part = this.chunk.split_to(this.chunk.len().min(STEP));
                 taken += part.len();
-                encoder.write(&part)
+                this.unflushed += part.len();
+                let out = encoder.write(&part);
+                if this.unflushed < STEP {
+                    out
+                } else {
+                    // Every `STEP` of it, as when the stream pauses.
+                    this.held = false;
+                    this.unflushed = 0;
+                    out.and_then(|mut out| {
+                        out.extend(encoder.flush()?);
+                        Ok(out)
+                    })
+                }
             } else {
                 match this.body.as_mut().poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => {
@@ -525,6 +549,7 @@ impl Stream for Compressed {
                     Poll::Ready(Some(Err(e))) => Err(e),
                     Poll::Pending if this.held => {
                         this.held = false;
+                        this.unflushed = 0;
                         this.encoder.as_mut().map_or(Ok(Vec::new()), Encoder::flush)
                     }
                     Poll::Pending => return Poll::Pending,
@@ -1097,6 +1122,58 @@ mod tests {
             }
             assert_eq!(allowed.load(Relaxed), chunks.len(), "{encoding}");
             assert_eq!(decoded(encoding, &pieces), (chunks.concat(), true));
+        }
+    }
+
+    /// A stream that never pauses is still sent every `STEP` of it, so a client never waits for
+    /// more, and brotli does not keep megabytes for a block it has not ended.
+    #[test]
+    fn a_stream_that_never_pauses_is_sent_every_step() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        for encoding in ["br", "gzip"] {
+            let (chunk, chunks) = (text(STEP / 4), 40);
+            let given = Arc::new(AtomicUsize::new(0));
+            let counted = given.clone();
+            let source = futures_util::stream::iter(std::iter::repeat_n(chunk.clone(), chunks))
+                .map(move |chunk| {
+                    counted.fetch_add(chunk.len(), Relaxed);
+                    Ok(chunk)
+                });
+            let reply = actus_reply::build_reply()
+                .header("Content-Type", "text/plain")
+                .body(actus_reply::stream(source))
+                .done();
+            let ReplyData::Rich(spec) =
+                CompressionLayer::new().compress_reply(reply, Some(encoding))
+            else {
+                panic!("expected Rich")
+            };
+            let ReplyData::Stream(mut body) = spec.payload else {
+                panic!("expected a stream, got {:?}", spec.payload)
+            };
+            let cx = &mut Context::from_waker(std::task::Waker::noop());
+            let mut pieces = Vec::new();
+            loop {
+                match body.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(piece)) => {
+                        pieces.push(piece.unwrap());
+                        // Held back: at most what it had since it last flushed, and the chunk in hand.
+                        let (read, _) = decoded(encoding, &pieces);
+                        let held = given.load(Relaxed) - read.len();
+                        assert!(held < STEP + chunk.len(), "{encoding}: {held} held back");
+                    }
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {}
+                }
+            }
+            assert!(
+                pieces.len() > chunks * chunk.len() / STEP,
+                "{encoding}: {}",
+                pieces.len()
+            );
+            assert_eq!(decoded(encoding, &pieces), (chunk.repeat(chunks), true));
         }
     }
 
