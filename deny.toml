@@ -31,6 +31,11 @@ confidence-threshold = 0.8
 # Two copies of one crate is a warning, not an error — the hyper/tokio
 # ecosystem commonly carries transitional duplicate versions.
 multiple-versions = "warn"
+# Known duplicates, each with its reason. A skip that no longer matches is a
+# warning of its own (`unmatched-skip`), so each one leaves when its cause does.
+skip = [
+    { crate = "syn@2", reason = "syn 2 to 3: async-trait is on syn 3, while actus-controller-macros and the macros of serde, tokio, tracing, futures and thiserror are on syn 2, so moving ours alone would not end it. All are proc macros, used at build time only." },
+]
 wildcards = "deny"
 # actus-server's dev-dependency on `actus` is intentionally a version-less path
 # dep: `actus` depends on `actus-server`, so the back-edge must be dropped from
