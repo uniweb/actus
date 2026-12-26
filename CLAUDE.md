@@ -46,7 +46,7 @@ cargo clippy --all-targets --features actus/compression,actus/websocket,actus/op
 cargo clippy -p actus --lib
 ```
 
-The last line is the only one with every feature off. A build of the whole workspace has them on even without `--features`: `examples/basic` enables all three, `actus-server`'s dev-dependencies enable `websocket`, and Cargo unifies features across a build (measured 2026-12-26: 245 tests either way). An app that enables no features compiles what `cargo clippy -p actus --lib` checks.
+The last line is the only one with every feature off. A build of the whole workspace has them on even without `--features`: `examples/basic` enables all three, `actus-server`'s dev-dependencies enable `websocket`, and Cargo unifies features across a build (measured 2026-12-26: the two `cargo test` lines above run the same tests). An app that enables no features compiles what `cargo clippy -p actus --lib` checks.
 
 ## Testing patterns
 
