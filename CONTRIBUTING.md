@@ -57,6 +57,11 @@ three, `actus-server`'s dev-dependencies enable `websocket`, and Cargo unifies
 features across a build. The library built alone is what an app that enables
 no features compiles.
 
+CI also fails on Cargo's own lints (an unused dependency, a manifest field that
+repeats another), which `-D warnings` doesn't reach. To have them fail here too,
+set `CARGO_BUILD_WARNINGS=deny` for the commands above; Cargo respects it from
+1.97.
+
 If you touched `crates/actus-server/src/server.rs`, anything under
 `crates/actus-server/src/middleware/`, or the routing in
 `crates/actus-controller/src/lib.rs`, also smoke-test the examples end-to-end:

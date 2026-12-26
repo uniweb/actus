@@ -157,6 +157,12 @@ git diff --quiet -- Cargo.lock && _warn "Cargo.lock unchanged (unexpected, but n
 # ═════════════════════════════════════════════════════════════════════════════
 ALL_FEATURES="actus/compression,actus/websocket,actus/openapi"
 
+# A warning fails the gate, as it fails CI. `-D warnings` reaches only the
+# compiler's; this reaches Cargo's own lints too (an unused dependency, a
+# manifest field that repeats another). Cargo respects it from 1.97: an older
+# one ignores it, and CI is the authority.
+export CARGO_BUILD_WARNINGS=deny
+
 _step "Gate: rustfmt"
 cargo fmt --all -- --check
 _ok "fmt"

@@ -76,7 +76,7 @@ a public repository it is permanent. **If a tool, harness, or template appends o
 default, remove it before committing** — a default is not an exemption, and "the
 tooling added it" is not a reason it may stay.
 
-Before pushing, run the full check (build/test/clippy/fmt) with **both** feature configs, and clippy on the newest stable toolchain too (`rustup toolchain list`, then `cargo +<version> clippy --all-targets`): CI takes each new stable the day it ships, and a lint added there fails only there. After pushing, look at CI for that commit. If you touched anything in `crates/actus-server/src/server.rs`, `crates/actus-server/src/middleware/`, or the routing in `crates/actus-controller/src/lib.rs`, also smoke-test `examples/basic` end-to-end with `cargo run -p actus-basic-example` + `curl`.
+Before pushing, run the full check (build/test/clippy/fmt) with **both** feature configs, and clippy on the newest stable toolchain too (`rustup toolchain list`, then `cargo +<version> clippy --all-targets`): CI takes each new stable the day it ships, and a lint added there fails only there. CI also fails on Cargo's own lints, which `-D warnings` doesn't reach (an unused dependency, a manifest field that repeats another): set `CARGO_BUILD_WARNINGS=deny` for the full check, as CI does. After pushing, look at CI for that commit. If you touched anything in `crates/actus-server/src/server.rs`, `crates/actus-server/src/middleware/`, or the routing in `crates/actus-controller/src/lib.rs`, also smoke-test `examples/basic` end-to-end with `cargo run -p actus-basic-example` + `curl`.
 
 ### Releasing
 

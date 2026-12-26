@@ -7,7 +7,12 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # A warning fails CI. RUSTFLAGS reaches only the compiler's; Cargo's own lints
+  # (an unused dependency, a manifest field that repeats another) need
+  # CARGO_BUILD_WARNINGS, which Cargo respects from 1.97, so the msrv job's 1.88
+  # has RUSTFLAGS alone.
   RUSTFLAGS: "-D warnings"
+  CARGO_BUILD_WARNINGS: deny
 
 jobs:
   fmt:
