@@ -36,14 +36,17 @@ Default-off; opt in on the `actus` facade crate, which forwards to `actus-server
 - `websocket` — pulls in `tokio-tungstenite`; enables `actus::ws::upgrade(...)`, `WebSocket`, `Message`, and the `with_upgrades()` branch in the accept loop.
 - `openapi` — enables `actus::openapi::{generate, Options}` (OpenAPI 3.x doc generation). Pulls in no extra crates — it just compiles the module against the already-present `serde_json`.
 
-When touching code that's feature-gated, verify both configurations (default and all-features):
+When touching code that's feature-gated, verify both configurations (default and all-features), and the library alone:
 
 ```sh
 cargo test
 cargo test --features actus/compression,actus/websocket,actus/openapi
 cargo clippy --all-targets
 cargo clippy --all-targets --features actus/compression,actus/websocket,actus/openapi
+cargo clippy -p actus --lib
 ```
+
+The last line is the only one with every feature off. A build of the whole workspace has them on even without `--features`: `examples/basic` enables all three, `actus-server`'s dev-dependencies enable `websocket`, and Cargo unifies features across a build (measured 2026-12-26: 245 tests either way). An app that enables no features compiles what `cargo clippy -p actus --lib` checks.
 
 ## Testing patterns
 

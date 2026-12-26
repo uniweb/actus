@@ -165,7 +165,11 @@ _step "Gate: clippy (default features)"
 cargo clippy --all-targets -- -D warnings
 _step "Gate: clippy (all features)"
 cargo clippy --all-targets --features "$ALL_FEATURES" -- -D warnings
-_ok "clippy, both configs"
+# The workspace builds above have the features on either way (examples/basic and
+# actus-server's dev-dependencies enable them); the library alone has none.
+_step "Gate: clippy (the library alone, every feature off)"
+cargo clippy -p actus --lib -- -D warnings
+_ok "clippy, both configs and the library alone"
 
 _step "Gate: tests (default features)"
 cargo test --workspace

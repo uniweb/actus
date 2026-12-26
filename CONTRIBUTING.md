@@ -48,7 +48,14 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features actus/compression,actus/websocket,actus/openapi -- -D warnings
 cargo test
 cargo test --features actus/compression,actus/websocket,actus/openapi
+cargo clippy -p actus --lib -- -D warnings
 ```
+
+The last line is the only build with every feature off. A build of the whole
+workspace has them on even without `--features`: `examples/basic` enables all
+three, `actus-server`'s dev-dependencies enable `websocket`, and Cargo unifies
+features across a build. The library built alone is what an app that enables
+no features compiles.
 
 If you touched `crates/actus-server/src/server.rs`, anything under
 `crates/actus-server/src/middleware/`, or the routing in
