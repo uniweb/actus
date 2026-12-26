@@ -16,7 +16,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/uniweb/actus"
-homepage = "https://github.com/uniweb/actus"
 authors = ["Proximify Inc. <support@proximify.com>"]
 keywords = ["http", "web", "framework", "hyper", "router"]
 categories = ["web-programming::http-server", "web-programming"]
