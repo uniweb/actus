@@ -10,6 +10,8 @@ See [Stability](README.md#stability) for what the `1.x` series commits to.
 
 ## [Unreleased]
 
+## [1.12.0]
+
 ### Added
 
 - **A streamed body is compressed as it is sent.** With
@@ -538,7 +540,8 @@ The final pre-1.0 polish — renames for consistency and explicitness:
 - Compression honors `Cache-Control: no-transform`.
 - The after-chain now runs on every reply that has a body.
 
-[Unreleased]: https://github.com/uniweb/actus/compare/v1.11.1...HEAD
+[Unreleased]: https://github.com/uniweb/actus/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/uniweb/actus/compare/v1.11.1...v1.12.0
 [1.11.1]: https://github.com/uniweb/actus/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/uniweb/actus/compare/v1.10.1...v1.11.0
 [1.10.1]: https://github.com/uniweb/actus/compare/v1.10.0...v1.10.1
