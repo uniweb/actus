@@ -90,7 +90,6 @@ dependencies = [
  "actus",
  "actus-controller",
  "actus-reply",
- "anyhow",
  "async-trait",
  "brotli",
  "bytes",

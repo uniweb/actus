@@ -32,7 +32,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_urlencoded = { workspace = true }
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Observability
 tracing = { workspace = true }
